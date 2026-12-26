@@ -77,7 +77,8 @@ footer{padding:14px;text-align:center;color:var(--mut);font-size:11px}
 <label class="mut"><input type="checkbox" id="auto"> Otomatis</label>
 <span class="mut" id="last"></span>
 </div>
-<div class="warn">Tab ini harus tetap terbuka agar pemindaian jalan. Sinyal adalah hasil aturan indikator, bukan jaminan untung. Selalu uji dulu di Backtest dan Jurnal (paper).</div>
+<div class="warn">Tab ini harus tetap terbuka agar pemindaian jalan. Sinyal adalah hasil aturan indikator, bukan jaminan untung. Selalu uji dulu di Backtest dan Jurnal (paper). Target sinyal harus melewati biaya bolak-balik beberapa kali lipat (lihat Setelan).</div>
+<div id="statBar"></div>
 <div id="cfgBar"></div>
 <div id="cards"></div>
 </section>
@@ -167,6 +168,7 @@ function signalAt(ind,i,cfg,entryPx){
   let reject=null;
   if(!gate)reject=gateMsg;
   else if(netTP<=0)reject='Target ('+tpPct.toFixed(2)+'%) lebih kecil dari biaya ('+cost.toFixed(2)+'%)';
+  else if(cfg.minTpX>0&&tpPct<cfg.minTpX*cost)reject='Target '+tpPct.toFixed(2)+'% kurang dari '+cfg.minTpX+'x biaya bolak-balik ('+(cfg.minTpX*cost).toFixed(2)+'%)';
   else if(rr<cfg.minRR)reject='R:R bersih '+rr.toFixed(2)+' di bawah '+cfg.minRR;
   else if(score<cfg.minScore)reject='Skor '+score+' di bawah batas '+cfg.minScore;
   return{score,why,gate,ok:!reject,reject,rsi:r,volR,atrPct:a/c[i]*100,entry,tp,sl,tpPct,slPct,netTP,netSL,rr,cost,candleT:ind.t[i]};
@@ -200,7 +202,7 @@ function stats(tr){
 
 const $=s=>document.querySelector(s);
 const LSK='scalpradar.v1',LSJ='scalpradar.journal.v1';
-const DEF={tf:'1h',mode:'pullback',quote:'IDR',symbols:'BTC,ETH,BNB,SOL,XRP,DOGE,ADA,TRX,LINK,AVAX',fee:0.22,slip:0.05,tpAtr:2,slAtr:1.2,minScore:70,minRR:1,maxBars:24,cooldown:15,refresh:15,modal:1000,risk:1,tgToken:'',tgChat:'',autoPaper:false};
+const DEF={tf:'1h',mode:'pullback',quote:'IDR',symbols:'BTC,ETH,BNB,SOL,XRP,DOGE,ADA,TRX,LINK,AVAX',fee:0.22,slip:0.05,tpAtr:2,slAtr:1.2,minScore:70,minRR:1,minTpX:3,maxBars:24,cooldown:15,refresh:15,modal:1000,risk:1,dayMaxLoss:3,dayLossPct:3,jamSepi:'peringatan',tgToken:'',tgChat:'',autoPaper:false};
 const FIELDS=[
 ['tf','Timeframe','sel',['1m','3m','5m','15m','1h','4h']],
 ['mode','Mode sinyal','sel',[['pullback','Pantulan EMA21 (tren naik)'],['momentum','Momentum / breakout']]],
@@ -212,11 +214,15 @@ const FIELDS=[
 ['slAtr','Stop loss (× ATR)','num'],
 ['minScore','Skor minimum sinyal (0-100)','num'],
 ['minRR','R:R bersih minimum','num'],
+['minTpX','Target minimum (× biaya bolak-balik; 0 = nonaktif)','num'],
 ['maxBars','Batas waktu posisi (jumlah candle)','num'],
 ['cooldown','Jeda alarm per koin (menit)','num'],
 ['refresh','Interval pindai (detik)','num'],
 ['modal','Modal paper trading (USDT)','num'],
 ['risk','Risiko per transaksi (% modal)','num'],
+['dayMaxLoss','Batas transaksi kalah per hari (0 = nonaktif)','num'],
+['dayLossPct','Batas rugi harian (% modal, 0 = nonaktif)','num'],
+['jamSepi','Saat jam sepi (di luar 15.00-24.00 WIB)','sel',[['peringatan','Beri peringatan saja'],['blok','Hentikan sinyal baru']]],
 ['tgToken','Telegram Bot Token (opsional)','txt'],
 ['tgChat','Telegram Chat ID (opsional)','txt']
 ];
@@ -274,12 +280,42 @@ async function fetchK(base,tf,lim){
 }
 const curOf=src=>src&&src.indexOf('IDR')>=0?'IDR':'USDT';
 
+
+// ---------- Jam ramai & batas rugi harian ----------
+function jamWib(){const h=+new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Jakarta',hour:'2-digit',hour12:false}).format(new Date());return h%24}
+function jamInfo(h){
+  if(h==null)h=jamWib();
+  if(h>=20)return{lv:'ramai',sepi:false,txt:'Jam ramai (Eropa + Amerika buka)'};
+  if(h>=15)return{lv:'cukup',sepi:false,txt:'Cukup ramai (Eropa buka)'};
+  return{lv:'sepi',sepi:true,txt:'Jam sepi: sinyal lebih sering palsu dan selisih harga lebih lebar'};
+}
+function hariKey(ms){return new Date(ms).toLocaleDateString('en-CA',{timeZone:'Asia/Jakarta'})}
+function dayStats(){
+  const k=hariKey(Date.now()),t=jr.closed.filter(x=>x.closeAt&&hariKey(x.closeAt)===k);
+  return{n:t.length,kalah:t.filter(x=>x.pnl<0).length,pnl:t.reduce((a,x)=>a+x.pnl,0)};
+}
+function haltInfo(){
+  const d=dayStats(),m=[];let halt=false;
+  if(cfg.dayMaxLoss>0&&d.kalah>=cfg.dayMaxLoss){halt=true;m.push('Batas transaksi kalah hari ini tercapai ('+d.kalah+'/'+cfg.dayMaxLoss+')')}
+  const lim=cfg.dayLossPct>0?cfg.modal*cfg.dayLossPct/100:0;
+  if(lim>0&&d.pnl<=-lim){halt=true;m.push('Batas rugi harian tercapai ('+d.pnl.toFixed(2)+' dari batas -'+lim.toFixed(2)+' USDT)')}
+  const j=jamInfo();
+  if(j.sepi&&cfg.jamSepi==='blok'){halt=true;m.push('Jam sepi: sinyal baru dihentikan (sesuai Setelan)')}
+  return{halt,msgs:m,d,j};
+}
+function renderStatus(){
+  const h=haltInfo(),j=h.j,d=h.d;let o='';
+  if(h.halt)o+='<div class="badb"><b>Sinyal baru dihentikan.</b><br>'+h.msgs.join('<br>')+'<br>Alarm dan posisi paper otomatis tidak dibuka. Posisi yang sudah terbuka tetap dipantau. Hitungan harian berulang setiap tengah malam WIB.</div>';
+  o+='<div class="'+(j.lv==='ramai'?'okb':(j.lv==='cukup'?'warn':'badb'))+'"><b>'+String(jamWib()).padStart(2,'0')+'.xx WIB: '+j.txt+'</b>'+(j.sepi&&!h.halt?'<br>Jika tetap masuk, ukuran dikecilkan dan target lebih hati-hati.':'')+'<br>Hari ini: '+d.n+' transaksi paper, '+d.kalah+' kalah, P&amp;L '+(d.pnl>=0?'+':'')+d.pnl.toFixed(2)+' USDT.</div>';
+  $('#statBar').innerHTML=o;
+}
+
 // ---------- Alert ----------
 function beep(){try{const A=new(window.AudioContext||window.webkitAudioContext)(),o=A.createOscillator(),g=A.createGain();o.connect(g);g.connect(A.destination);o.frequency.value=880;g.gain.value=.15;o.start();setTimeout(()=>{o.stop();A.close()},250)}catch(e){}}
 async function tg(text){if(!cfg.tgToken||!cfg.tgChat)return false;try{const r=await fetch(`https://api.telegram.org/bot${encodeURIComponent(cfg.tgToken)}/sendMessage`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({chat_id:cfg.tgChat,text})});const j=await r.json();return!!j.ok}catch(e){return false}}
 function alertSignal(sym,s,src){
   const cu=curOf(src);
-  const txt=`SINYAL BELI ${sym}/${cu} (${cfg.tf})\nSkor ${s.score}/100\nMasuk ~${fmt(s.entry)} ${cu}\nTP ${fmt(s.tp)} (${pct(s.tpPct)})\nSL ${fmt(s.sl)} (-${s.slPct.toFixed(2)}%)\nR:R bersih ${s.rr.toFixed(2)}\nSumber: ${src}\n${s.why.join(', ')}`;
+  const jj=jamInfo(),txt=(jj.sepi?'⚠ JAM SEPI, hati-hati\n':'')+`SINYAL BELI ${sym}/${cu} (${cfg.tf})\nSkor ${s.score}/100\nMasuk ~${fmt(s.entry)} ${cu}\nTP ${fmt(s.tp)} (${pct(s.tpPct)})\nSL ${fmt(s.sl)} (-${s.slPct.toFixed(2)}%)\nR:R bersih ${s.rr.toFixed(2)}\nSumber: ${src}\n${s.why.join(', ')}`;
   beep();try{navigator.vibrate&&navigator.vibrate(200)}catch(e){}
   try{if('Notification'in window&&Notification.permission==='granted')new Notification('Scalp Radar: '+sym,{body:`Skor ${s.score} | TP ${fmt(s.tp)} | SL ${fmt(s.sl)}`})}catch(e){}
   tg(txt);
@@ -322,7 +358,7 @@ async function scanAll(){
   if(S.busy)return;S.busy=true;$('#stat').textContent='memindai…';
   const list=syms();
   const res=await Promise.allSettled(list.map(s=>fetchK(s,cfg.tf,300)));
-  let okc=0;
+  let okc=0;const hl=haltInfo();
   res.forEach((r,idx)=>{
     const sym=list[idx];
     if(r.status!=='fulfilled'||r.value.cs.length<80){S.data[sym]={err:true};return}
@@ -331,7 +367,7 @@ async function scanAll(){
     S.data[sym]={candles:cs,price,src};
     const ind=prepare(closed),s=signalAt(ind,closed.length-1,cfg,price);
     S.sig[sym]=s;
-    if(s&&s.ok&&S.lastAlert[sym]!==s.candleT){
+    if(s&&s.ok&&!hl.halt&&S.lastAlert[sym]!==s.candleT){
       const gap=Date.now()-(S.lastAlert[sym+'_ts']||0);
       if(gap>=cfg.cooldown*60000){
         S.lastAlert[sym]=s.candleT;S.lastAlert[sym+'_ts']=Date.now();
@@ -349,8 +385,9 @@ function card(sym){
   const d=S.data[sym],s=S.sig[sym];
   if(!d)return`<div class="card"><b>${sym}</b> <span class="mut">memuat…</span></div>`;
   if(d.err||!s)return`<div class="card"><b>${sym}</b> <span class="mut">data tidak tersedia</span></div>`;
-  const cls=s.ok?'buy':(s.gate&&s.score>=cfg.minScore-15?'watch':'wait');
-  const lab=s.ok?'SINYAL BELI':(cls==='watch'?'PANTAU':'TUNGGU');
+  const hold=s.ok&&haltInfo().halt;
+  const cls=hold?'watch':(s.ok?'buy':(s.gate&&s.score>=cfg.minScore-15?'watch':'wait'));
+  const lab=hold?'DITAHAN (batas)':(s.ok?'SINYAL BELI':(cls==='watch'?'PANTAU':'TUNGGU'));
   return`<div class="card ${cls}">
 <div class="row"><span class="sym">${sym}<span class="mut">/${curOf(d.src)}</span></span><span class="badge ${cls}">${lab}</span></div>
 <div class="row" style="margin-top:4px"><span>${fmt(d.price)}</span><span class="mut">Skor ${s.score}/100</span></div>
@@ -365,7 +402,7 @@ ${s.reject?`<div class="rej">⚠ ${s.reject}</div>`:''}
 </div>`;
 }
 function renderRadar(){
-  renderBadge();
+  renderBadge();renderStatus();
   const list=syms().slice().sort((a,b)=>((S.sig[b]||{}).ok?1000:0)+((S.sig[b]||{}).score||0)-(((S.sig[a]||{}).ok?1000:0)+((S.sig[a]||{}).score||0)));
   $('#cards').innerHTML=list.map(card).join('')||'<div class="note">Belum ada koin. Isi di Setelan.</div>';
 }
@@ -384,7 +421,7 @@ function drawLine(cv,ys){
 function statRow(name,s){return`<tr><td>${name}</td><td>${s.n}</td><td>${s.wr.toFixed(0)}%</td><td class="${cl(s.sum)}">${pct(s.sum,1)}</td><td>${s.pf.toFixed(2)}</td><td>${s.dd.toFixed(1)}%</td></tr>`}
 const LSB='scalpradar.bt.v1';
 const MODES={pullback:'Pantulan EMA21',momentum:'Momentum/breakout'};
-function btKey(tf,mode){return tf+'|'+mode+'|'+cfg.fee+'|'+cfg.slip}
+function btKey(tf,mode){return tf+'|'+mode+'|'+cfg.fee+'|'+cfg.slip+'|'+(cfg.minTpX||0)}
 function btPass(s,so){return s.n>=30&&so.n>=10&&s.sum>0&&so.sum>0&&s.pf>=1.2&&so.pf>=1.1}
 function btSave(tf,mode,s,so){const m=load(LSB,{});m[btKey(tf,mode)]={pass:btPass(s,so),net:s.sum,oos:so.sum,n:s.n,ts:Date.now()};save(LSB,m)}
 function renderBadge(){
@@ -444,7 +481,7 @@ async function runCompare(){
     all.sort((a,b)=>a.t-b.t);
     const st=stats(all),so=stats(all.filter(t=>t.oos));
     const pass=btPass(st,so);rows.push({tf,mode,st,so,pass});
-    const m=load(LSB,{});m[tf+'|'+mode+'|'+cfg.fee+'|'+cfg.slip]={pass,net:st.sum,oos:so.sum,n:st.n,ts:Date.now()};save(LSB,m);
+    const m=load(LSB,{});m[btKey(tf,mode)]={pass,net:st.sum,oos:so.sum,n:st.n,ts:Date.now()};save(LSB,m);
   }
   const np=rows.filter(r=>r.pass).length;
   const msg=np?`${np} dari ${rows.length} kombinasi lulus. Karena beberapa kombinasi diuji sekaligus, satu bisa lulus karena kebetulan. Lanjutkan ke paper trading 1-2 minggu, jangan langsung uang asli.`:'Tidak ada kombinasi yang lulus. Jangan gunakan uang asli dengan aturan ini.';
